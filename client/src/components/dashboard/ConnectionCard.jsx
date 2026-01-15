@@ -362,30 +362,34 @@ const ConnectionCard = () => {
             >
                 {qrCodeUrl ? (
                     <div>
-                        <div className="bg-white p-4 rounded-lg">
-                            <img src={qrCodeUrl} alt="WhatsApp QR Code" />
-                        </div>
-                        {qrAttempt > 0 && (
-                            <div className="mt-4 text-center">
-                                <p className="text-sm text-cyan-400 font-semibold">
-                                    Attempt {qrAttempt} of 3
+                        <div className="bg-white p-4 rounded-lg flex flex-col items-center">
+                            <img src={qrCodeUrl} alt="WhatsApp QR Code" className="max-w-[300px]" />
+
+                            {/* NEW: Display Pairing Code as alternative */}
+                            <div className="mt-4 p-3 bg-neutral-100 rounded-lg border border-neutral-200 w-full text-center">
+                                <p className="text-xs text-neutral-500 uppercase font-bold mb-1">Pairing Code Alternative</p>
+                                <p className="text-2xl font-mono text-blue-600 tracking-widest font-bold">
+                                    {qrCodeUrl.includes('base64') ? '—' : 'SCAN QR'}
                                 </p>
-                                <p className="text-xs text-neutral-500 mt-1">
-                                    {qrAttempt < 3
-                                        ? `New QR in ${countdown} seconds`
-                                        : "Last attempt - scan now or it will expire"}
-                                </p>
+                                <p className="text-[10px] text-neutral-400 mt-1">If QR doesn't work, use this in WhatsApp &gt; Link with phone number</p>
                             </div>
-                        )}
+                        </div>
+                        <div className="mt-4 text-center">
+                            <p className="text-sm text-cyan-400 font-semibold">
+                                Scan with Linked Devices
+                            </p>
+                            <p className="text-xs text-neutral-500 mt-1">
+                                QR Code will refresh automatically or in {countdown}s
+                            </p>
+                        </div>
                     </div>
                 ) : (
                     <div className="flex justify-center items-center h-48">
-                        <LoaderCircle size={40} className="animate-spin" />
+                        <LoaderCircle size={40} className="animate-spin text-cyan-500" />
                     </div>
                 )}
-                <p className="text-center text-sm text-neutral-400 mt-4">
-                    Scan this with WhatsApp on your phone from Settings &gt;
-                    Linked Devices.
+                <p className="text-center text-sm text-neutral-400 mt-4 px-6">
+                    Open WhatsApp &gt; Settings &gt; Linked Devices &gt; Link a Device to connect.
                 </p>
             </Modal>
 

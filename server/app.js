@@ -15,8 +15,8 @@ const clientBuildPath = path.resolve(__dirname, '../client/dist');
 import cors from 'cors';
 
 import connectDB from './db/db.js';
-import { clients, restoreSessions } from './controllers/whatsappController.js';
 import { handleWebhook } from './controllers/paymentController.js';
+import { handleEvolutionWebhook } from './controllers/evolutionWebhookController.js';
 import { startKeepAlive } from './utils/keepAlive.js';
 import './utils/whatsappKeepAlive.js'; // Start daily WhatsApp session keep-alive
 
@@ -55,19 +55,11 @@ app.get('/api/health', (req, res) => {
   res.json({ status: 'healthy', uptime: process.uptime() });
 });
 
-app.get('/api/debug/status', (req, res) => {
-  const activeClients = Object.keys(clients).map(id => ({
-    id,
-    status: clients[id].status,
-    hasSock: !!clients[id].sock,
-    hasUser: !!clients[id].sock?.user
-  }));
-
+app.get('/api/debug/gateway', (req, res) => {
   res.json({
+    gateway: process.env.EVOLUTION_API_URL || 'http://localhost:8080',
     instance: `${os.hostname()}-${process.pid}`,
-    version: '1.1.20',
-    activeClients,
-    redis: process.env.REDIS_URL ? 'URL SET' : `${process.env.REDIS_HOST}:${process.env.REDIS_PORT}`
+    version: '1.2.0'
   });
 });
 // Dummy root removed to allow React app to load via static middleware
@@ -99,6 +91,7 @@ app.use((req, res, next) => {
 
 // Note: express.json() should NOT be used for webhook route, so webhook route is defined before paymentRoutes below.
 app.post('/api/payment/webhook', express.raw({ type: 'application/json' }), handleWebhook);
+app.post('/api/evolution/webhook', express.json(), handleEvolutionWebhook);
 
 
 // Health check already defined at top
@@ -231,18 +224,8 @@ process.on('SIGINT', async () => {
     console.log('HTTP server closed.');
 
     // ZERO-DELETION POLICY: Do NOT logout or destroy WhatsApp clients on restart
-    // Sessions are persisted in MongoDB and will be restored on next startup
-    Object.values(clients).forEach((clientData) => {
-      if (clientData && clientData.sock) {
-        console.log(`Preserving WhatsApp session for next restart...`);
-        // Just end the socket connection gracefully, but keep auth data
-        try {
-          clientData.sock.end();
-        } catch (e) {
-          // Ignore errors during shutdown
-        }
-      }
-    });
+    // Sessions are managed by the Evolution API gateway
+    console.log('Shutting down server. Evolution API gateway will keep sessions alive.');
 
     console.log('All WhatsApp sessions preserved. Ready for restart.');
     process.exit(0);

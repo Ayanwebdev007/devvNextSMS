@@ -1,9 +1,4 @@
-import asyncHandler from 'express-async-handler';
-import { Business } from '../models/business.model.js';
-import { Message } from '../models/message.model.js';
-import { messageQueue } from '../workers/queue.js';
-import { wakeWorker } from '../utils/workerManager.js';
-import { clients, initializeClient } from './whatsappController.js';
+import { evolutionService } from '../services/evolution.service.js';
 
 export const sendSimpleMessage = asyncHandler(async (req, res) => {
     // Support both GET (query) and POST (body)
@@ -40,41 +35,20 @@ export const sendSimpleMessage = asyncHandler(async (req, res) => {
         });
     }
 
-    // 🔥 Auto-load session if not in memory (API works after months of inactivity)
-    let client = clients[businessId.toString()];
-    if (!client || client.status !== 'ready') {
-        console.log(`[API] Session not ready for ${businessId}. Initializing/Ensuring readiness...`);
-        try {
-            // Only trigger init if completely missing
-            if (!client) {
-                await initializeClient(businessId.toString());
-            }
+    // 🔥 Automatic Gateway connection check
+    const state = await evolutionService.getStatus(businessId.toString());
+    if (state !== 'open') {
+        console.log(`[API] Session not ready for ${businessId}. Current state: ${state}`);
 
-            // 🚀 STRATEGY: Wait up to 10 seconds for session to become "ready"
-            let isReady = false;
-            for (let i = 0; i < 10; i++) {
-                client = clients[businessId.toString()];
-                if (client?.status === 'ready') {
-                    isReady = true;
-                    break;
-                }
-                console.log(`[API] Waiting for session readiness... (${i + 1}s)`);
-                await new Promise(resolve => setTimeout(resolve, 1000));
-            }
-
-            if (!isReady) {
-                return res.status(503).json({
-                    status: 'error',
-                    message: 'WhatsApp session is still connecting. Please try again in a few seconds.'
-                });
-            }
-        } catch (err) {
-            console.error(`[API] Failed to initialize session: ${err.message}`);
-            return res.status(500).json({
-                status: 'error',
-                message: 'Failed to initialize WhatsApp session'
-            });
+        // If disconnected, try to auto-init instance (don't wait for scan here, just ensure instance exists)
+        if (state === 'disconnected') {
+            await evolutionService.createInstance(businessId.toString());
         }
+
+        return res.status(503).json({
+            status: 'error',
+            message: 'WhatsApp session is not active. Please connect via dashboard.'
+        });
     }
 
     // 🔴 CRITICAL FIX: Create DB record so API messages show in Dashboard History

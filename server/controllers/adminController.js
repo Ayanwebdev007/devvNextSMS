@@ -7,33 +7,24 @@ import { Message } from '../models/message.model.js';
 import { Activity } from '../models/activity.model.js';
 
 
-import { clients, deleteSessionFolder } from './whatsappController.js';
-import { SessionStore } from '../models/sessionStore.model.js';
+import { evolutionService } from '../services/evolution.service.js';
 
 export const getAllBusinesses = asyncHandler(async (req, res) => {
     const businesses = await Business.find({})
         .select('-password') // Exclude passwords for security
         .populate('plan');
 
-    // 🛰️ Add Live WhatsApp Status from Memory & SELF-HEALING SYNC
+    // 🛰️ Add Live WhatsApp Status from Gateway
     const businessesWithStatus = await Promise.all(businesses.map(async b => {
         const busObj = b.toObject();
-        const client = clients[busObj._id.toString()];
 
-        let waStatus = busObj.sessionStatus || 'disconnected';
+        // Fetch real-time status from gateway
+        const state = await evolutionService.getStatus(busObj._id.toString());
 
-        if (client?.status === 'ready') {
-            waStatus = 'connected';
-        } else if (client?.qr) {
-            waStatus = 'qr_pending';
-        } else if (client || busObj.sessionStatus === 'initializing') {
-            waStatus = 'initializing';
-        } else if (waStatus === 'qr_pending' || waStatus === 'initializing') {
-            // 🔥 SELF-HEALING: Status is stuck in DB but not in memory
-            console.log(`[SELF-HEALING] Resetting stuck status for ${busObj._id} (${waStatus} -> disconnected)`);
-            waStatus = 'disconnected';
-            await Business.updateOne({ _id: b._id }, { sessionStatus: 'disconnected', qrAttempt: 0 });
-        }
+        let waStatus = 'disconnected';
+        if (state === 'open') waStatus = 'connected';
+        if (state === 'connecting') waStatus = 'initializing';
+        // Note: Evolution handles temporary disconnects, so we map 'close' etc back to disconnected for the UI
 
         return {
             ...busObj,
@@ -272,27 +263,22 @@ export const getAdminDashboardStats = asyncHandler(async (req, res) => {
 export const adminDisconnectSession = asyncHandler(async (req, res) => {
     const { id } = req.params;
     const businessId = id;
-    const client = clients[businessId];
 
-    console.log(`[ADMIN] Force disconnecting session for ${businessId}`);
+    console.log(`[ADMIN] Force deleting instance for ${businessId}`);
 
-    if (client) {
-        client.manualDisconnect = true;
-        if (client.sock) {
-            try { await client.sock.logout(); } catch (e) { }
-        }
-        delete clients[businessId];
+    try {
+        await evolutionService.deleteInstance(businessId);
+
+        await Business.findByIdAndUpdate(businessId, { sessionStatus: "disconnected", qrAttempt: 0 });
+
+        await Activity.create({
+            businessId,
+            event: 'disconnected',
+            details: 'Admin Override: Instance deleted from gateway by administrator'
+        });
+
+        res.json({ message: "Session force-disconnected successfully" });
+    } catch (error) {
+        res.status(500).json({ message: "Failed to force disconnect", error: error.message });
     }
-
-    // Full cleanup
-    await deleteSessionFolder(businessId);
-    await Business.findByIdAndUpdate(businessId, { sessionStatus: "disconnected", qrAttempt: 0 });
-
-    await Activity.create({
-        businessId,
-        event: 'disconnected',
-        details: 'Admin Override: Session force-disconnected by administrator'
-    });
-
-    res.json({ message: "Session force-disconnected successfully" });
 });

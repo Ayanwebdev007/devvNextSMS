@@ -1,14 +1,13 @@
 import "./env.js";
 import os from "os";
-
 import bullmq from "bullmq";
 const { Worker } = bullmq;
 
-import { clients, restoreSessions, initializeClient } from "./controllers/whatsappController.js";
 import { Business } from "./models/business.model.js";
 import { Message } from "./models/message.model.js";
 import { Campaign } from "./models/campaign.model.js";
 import { initializeWorkerManager, wakeWorker } from "./utils/workerManager.js";
+import { evolutionService } from "./services/evolution.service.js";
 
 import fs from "fs";
 import path from "path";
@@ -35,130 +34,38 @@ export const startWorker = async () => {
         return;
     }
 
-    console.log("[WORKER] Initializing Baileys message worker...");
+    console.log("[WORKER] Initializing Evolution API message worker...");
 
     worker = new Worker(
         "nextsms_prod_v1",
         async (job) => {
-
-            const { messageId, businessId, campaignId, recipient, text, mediaUrl, filePath, variables, minDelay, maxDelay } =
-                job.data;
-
+            const { messageId, businessId, campaignId, recipient, text, mediaUrl, variables, minDelay, maxDelay } = job.data;
             const startTime = Date.now();
+
             console.log(`\n[WORKER] [Job:${job.id}] 📨 Start processing for ${recipient} (Business: ${businessId})`);
 
-            // 🔥 Mark worker as active (resets idle timer)
+            // 🔥 Mark worker as active
             wakeWorker();
 
-            // 📊 Log available sessions for debugging
-            const activeSessions = Object.keys(clients);
-            console.log(`[WORKER] [Job:${job.id}] Active sessions in memory: [${activeSessions.join(", ")}]`);
-
             try {
-                //  Fetch Business Early (Used for session checks and footers)
+                // 1. Fetch Business & Check Session Status via Evolution API
                 const business = await Business.findById(businessId);
                 if (!business) throw new Error("Business not found");
+
+                const status = await evolutionService.getStatus(businessId);
+                if (status !== 'open') {
+                    console.log(`[WORKER] [Job:${job.id}] Session not open (Status: ${status}). Retrying...`);
+                    throw new Error("RETRY_LATER: Session not connected in Gateway");
+                }
 
                 if (campaignId) {
                     const campaign = await Campaign.findById(campaignId);
                     if (campaign && campaign.status === 'paused') {
-                        console.log(`[WORKER] [Job:${job.id}] Campaign paused. Waiting...`);
                         throw new Error("RETRY_LATER: Campaign paused");
                     }
                 }
 
-                // 🔒 Lock Check: Only the owner of the session should process its messages
-                const { SessionStore } = await import("./models/sessionStore.model.js");
-                const sessionEntry = await SessionStore.findOne({ businessId });
-                if (sessionEntry && sessionEntry.masterId && sessionEntry.masterId !== INSTANCE_ID) {
-                    console.log(`[WORKER] [Job:${job.id}] Delaying - Managed by instance (${sessionEntry.masterId})`);
-                    throw new Error(`RETRY_LATER: Managed by instance ${sessionEntry.masterId}`);
-                }
-
-                // 🕵️ EXTRA SAFETY: Double check heartbeats
-                const now = new Date();
-                const timeout = 30000;
-                if (sessionEntry && sessionEntry.lastHeartbeat && (now - sessionEntry.lastHeartbeat) > timeout) {
-                    console.log(`[WORKER] [Job:${job.id}] Master ${sessionEntry.masterId} is STALE. Waiting for handover...`);
-                    throw new Error("RETRY_LATER: Master stale");
-                }
-
-                // 🔍 Session Check (Consumer Only - No Competing Init)
-                let clientData = clients[businessId];
-
-                if (!clientData || clientData.status !== "ready") {
-                    console.log(`[WORKER] [Job:${job.id}] Session not ready (Status: ${clientData?.status || 'missing'}). Waiting...`);
-
-                    // PATIENT WAIT: Wait up to 30 seconds for session to stabilize/reconnect
-                    for (let i = 0; i < 30; i++) {
-                        await new Promise(r => setTimeout(r, 1000));
-                        clientData = clients[businessId];
-                        if (clientData?.status === "ready") break;
-                    }
-
-                    if (!clientData || clientData.status !== "ready") {
-                        // 1. If session exists in memory (even if disconnected), it means we are retrying.
-                        // DO NOT FAIL PERMANENTLY. Just wait.
-                        if (clientData) {
-                            console.log(`[WORKER] [Job:${job.id}] Session exists but isn't ready (${clientData.status}). Retrying later.`);
-                            throw new Error("RETRY_LATER: Session reconnecting");
-                        }
-
-                        // 2. If session completely missing, but DB says connected (e.g. restart happened)
-                        if (business && business.sessionStatus === "connected") {
-                            console.log(`[WORKER] [Job:${job.id}] Session missing in memory. 🛠️  Attempting SELF-HEALING restore for ${businessId}...`);
-
-                            // Active Self-Healing
-                            try {
-                                await initializeClient(businessId);
-                                // Wait 5s for it to connect
-                                await new Promise(r => setTimeout(r, 5000));
-                                clientData = clients[businessId];
-
-                                if (clientData?.status === "ready") {
-                                    console.log(`[WORKER] [Job:${job.id}] ✅ Self-healing successful! Resuming...`);
-                                } else {
-                                    throw new Error("RETRY_LATER: Healing in progress");
-                                }
-                            } catch (e) {
-                                console.error(`[WORKER] Healing failed: ${e.message}`);
-                                throw new Error("RETRY_LATER: Healing failed");
-                            }
-                        }
-
-                        // 3. Only fail if DB explicitly says disconnected AND we have no session in memory
-                        throw new Error(`WhatsApp not connected (Status: ${business?.sessionStatus || 'disconnected'})`);
-                    }
-                }
-
-                const sock = clientData.sock;
-
-                // 🕵️ EXTRA STABILITY CHECK: Ensure sock.user exists (Proof of authentication)
-                if (!sock.user) {
-                    console.warn(`[WORKER] [Job:${job.id}] Socket status is ready but sock.user is missing. Connection unstable. Waiting...`);
-                    await job.moveToDelayed(Date.now() + 5000);
-                    return;
-                }
-
-                // DEEP DEBUG: Check internal auth state
-                console.log(`[WORKER] [Job:${job.id}] Auth Debug: User=${sock.user?.id}, Me=${sock.authState?.creds?.me?.id}, Signal=${!!sock.authState?.creds?.signalIdentities}`);
-
-                if (!sock.authState?.creds?.me) {
-                    console.error(`[WORKER] [Job:${job.id}] CRITICAL: Socket has user but internal authState.creds.me is MISSING. Force restoring...`);
-                    // Force restore
-                    initializing.delete(businessId);
-                    delete clients[businessId];
-                    await initializeClient(businessId);
-                    throw new Error("RETRY_LATER: Internal state corrupted, restoring...");
-                }
-
-                // 🔌 SOCKET HEALTH CHECK (NEW)
-                // 🔌 SOCKET HEALTH CHECK REMOVED (Simplification)
-                // We rely on sock.sendMessage throwing an error if broken.
-
-                console.log(`[WORKER] [Job:${job.id}] Session verified (User: ${sock.user.id}). WS Open: ${sock.ws?.isOpen}. Preparing payload...`);
-
-                // 🔗 Variable Replacement Logic
+                // 2. Variable Replacement
                 let processedText = text;
                 if (variables && typeof variables === 'object') {
                     processedText = text.replace(/{{(\w+)}}/g, (match, key) => {
@@ -166,129 +73,19 @@ export const startWorker = async () => {
                     });
                 }
 
-                // ✅ Robust JID formatting (Auto-91 for 10-digit numbers)
+                // 3. Recipient Formatting
                 let cleanRecipient = recipient.toString().replace(/\D/g, "");
                 if (cleanRecipient.length === 10) {
                     cleanRecipient = "91" + cleanRecipient;
                 }
-                const jid = cleanRecipient.includes("@") ? cleanRecipient : `${cleanRecipient}@s.whatsapp.net`;
 
-                // Fetch campaign for buttons if campaignId exists
-                let buttons = [];
-                if (campaignId) {
-                    const campaign = await Campaign.findById(campaignId);
-                    if (campaign && campaign.buttons && campaign.buttons.length > 0) {
-                        buttons = campaign.buttons.map((btn, index) => ({
-                            buttonId: `${campaignId}_${index}`,
-                            buttonText: { displayText: btn.text },
-                            type: 1
-                        }));
-                    }
-                }
-
-                let messagePayload = { text: processedText };
-
-                // 📎 Media 
-                let resolvedPath = filePath ? path.resolve(__dirname, filePath) : null;
-                if (resolvedPath && !fs.existsSync(resolvedPath)) {
-                    resolvedPath = filePath;
-                }
-
-                if (resolvedPath && fs.existsSync(resolvedPath)) {
-                    console.log(`[WORKER] [Job:${job.id}] Sending media file: ${resolvedPath}`);
-                    messagePayload = {
-                        image: fs.readFileSync(resolvedPath),
-                        caption: processedText,
-                    };
-                } else if (mediaUrl) {
-                    messagePayload = {
-                        image: { url: mediaUrl },
-                        caption: processedText,
-                    };
-                }
-
-                // Add buttons to payload if any (Standard buttonsMessage format)
-                // NOTE: buttonsMessage only works with TEXT, not with images
-                if (buttons.length > 0) {
-                    // If there's media, we can't use buttons - strip them
-                    if (mediaUrl || (resolvedPath && fs.existsSync(resolvedPath))) {
-                        console.warn(`[WORKER] [Job:${job.id}] Buttons not supported with media. Sending media without buttons.`);
-                        // Keep the media payload as-is, no buttons
-                    } else {
-                        // Text-only message with buttons
-                        messagePayload.buttons = buttons;
-                        messagePayload.footer = business.name || "NextSMS";
-                    }
-                }
-
-                console.log(`[WORKER] [Job:${job.id}] Dispatching message to ${jid} (Auto-formatted)...`);
-
-                try {
-                    const result = await sock.sendMessage(jid, messagePayload);
-                    if (result) {
-                        console.log(`[WORKER] [Job:${job.id}] 🟢 WhatsApp ACK: Message accepted by server for ${jid}`);
-                    }
-                } catch (sendError) {
-                    // DETAILED ERROR LOGGING
-                    console.error(`[WORKER] [Job:${job.id}] Send Error: ${sendError.message}`);
-                    console.error(`[WORKER] [Job:${job.id}] Error Stack: ${sendError.stack}`);
-                    console.error(`[WORKER] [Job:${job.id}] Socket State - User: ${!!sock.user}, AuthState: ${!!sock.authState}, Creds: ${!!sock.authState?.creds}, Me: ${!!sock.authState?.creds?.me}`);
-
-                    console.log(`[WORKER] [Job:${job.id}] Attempting recovery retry...`);
-
-                    // Pause for 2s before retry
-                    await new Promise(r => setTimeout(r, 2000));
-
-                    try {
-                        await sock.sendMessage(jid, messagePayload);
-                    } catch (retryError) {
-                        if (buttons.length > 0) {
-                            console.warn(`[WORKER] [Job:${job.id}] Button delivery failed (${retryError.message}). Falling back to standard message...`);
-
-                            // Strip buttons and try one more time
-                            const fallbackPayload = { ...messagePayload };
-                            delete fallbackPayload.buttons;
-                            delete fallbackPayload.footer;
-                            delete fallbackPayload.headerType;
-
-                            await sock.sendMessage(jid, fallbackPayload);
-
-                            // Mark history as sent with fallback
-                            if (messageId) {
-                                await Message.findByIdAndUpdate(messageId, {
-                                    status: "sent",
-                                    errorMessage: "Buttons rejected by server; delivered as text fallback.",
-                                    content: processedText,
-                                    sentAt: new Date(),
-                                });
-                            } else {
-                                await Message.create({
-                                    businessId,
-                                    campaignId: campaignId || null,
-                                    recipient,
-                                    content: processedText,
-                                    status: "sent",
-                                    errorMessage: "Buttons rejected by server; delivered as text fallback.",
-                                    sentAt: new Date(),
-                                });
-                            }
-
-                            // Proceed to end of loop (don't create duplicate record)
-                            return;
-                        } else {
-                            throw retryError;
-                        }
-                    }
-                }
+                // 4. Send Message via Evolution API
+                console.log(`[WORKER] [Job:${job.id}] Dispatching to Evolution API...`);
+                await evolutionService.sendMessage(businessId, cleanRecipient, processedText, mediaUrl);
 
                 console.log(`[WORKER] [Job:${job.id}] ✅ Message sent to ${recipient} in ${Date.now() - startTime}ms`);
 
-                // Track activity for IDLE CLEANUP
-                if (clients[businessId]) {
-                    clients[businessId].lastActivity = Date.now();
-                }
-
-                // 💳 Campaign counts (Credits already deducted at reservation time)
+                // 5. Update Campaign & History
                 if (campaignId) {
                     const campaign = await Campaign.findByIdAndUpdate(
                         campaignId,
@@ -298,11 +95,9 @@ export const startWorker = async () => {
 
                     if (campaign && (campaign.sentCount + campaign.failedCount >= campaign.totalMessages)) {
                         await Campaign.updateOne({ _id: campaignId }, { status: 'completed' });
-                        console.log(`[WORKER] Campaign ${campaignId} marked as COMPLETED.`);
                     }
                 }
 
-                // Update or Create history record (Normal Success)
                 if (messageId) {
                     await Message.findByIdAndUpdate(messageId, {
                         status: "sent",
@@ -323,11 +118,9 @@ export const startWorker = async () => {
             } catch (error) {
                 const isTransient = error.message.includes("RETRY_LATER");
                 if (isTransient) {
-                    console.warn(`[WORKER] [Job:${job.id}] Transient delay: ${error.message}`);
-                    // Custom delay for specific transient errors
-                    const delay = error.message.includes("Campaign") ? 60000 : 10000;
+                    const delay = error.message.includes("Campaign") ? 60000 : 15000;
                     await job.moveToDelayed(Date.now() + delay);
-                    return; // Fail without moving to "failed" state or updating DB
+                    return;
                 }
 
                 console.error(`[WORKER] [Job:${job.id}] PERMANENT ERROR:`, error.message);
@@ -341,11 +134,10 @@ export const startWorker = async () => {
 
                     if (campaign && (campaign.sentCount + campaign.failedCount >= campaign.totalMessages)) {
                         await Campaign.updateOne({ _id: campaignId }, { status: 'completed' });
-                        console.log(`[WORKER] Campaign ${campaignId} marked as COMPLETED (with errors).`);
                     }
                 }
 
-                // 💳 REFUND: Return credit on permanent failure
+                // Refund credit
                 await Business.findByIdAndUpdate(businessId, { $inc: { credits: 1 } });
 
                 if (messageId) {
@@ -366,36 +158,24 @@ export const startWorker = async () => {
                 throw error;
             }
 
-            // ⏱️ Anti-ban delay
-            const min = minDelay || 4000;
-            const max = maxDelay || 10000;
-            const delay = Math.floor(Math.random() * (max - min + 1)) + min;
-
-            console.log(`[WORKER] [Job:${job.id}] Delaying next action for ${delay}ms...`);
+            // Anti-ban delay
+            const delay = Math.floor(Math.random() * ((maxDelay || 10000) - (minDelay || 4000) + 1)) + (minDelay || 4000);
             await new Promise((r) => setTimeout(r, delay));
         },
         {
             connection,
-            concurrency: 5,  // SCALABILITY: Allow 5 parallel jobs for multi-client support
-            lockDuration: 300000, // INCREASED: 5 minutes (Ensures worker doesn't lose lock during slow sends)
-            stalledInterval: 120000, // INCREASED: 2m (Avoids premature stalled checks)
-            maxStalledCount: 1,
-            drainDelay: 30000, // EXTREME: 30s delay when the queue is empty (Reduces background traffic)
+            concurrency: 5,
+            lockDuration: 60000,
             limiter: {
-                max: 50,      // Max 50 messages per client
-                duration: 60000,  // per minute
-                groupKey: 'businessId' // SCALABILITY: Limits apply per business, not globally
+                max: 50,
+                duration: 60000,
+                groupKey: 'businessId'
             },
-            removeOnComplete: { count: 100 }, // Auto-cleanup to save Redis memory
+            removeOnComplete: { count: 100 },
             removeOnFail: { count: 100 }
         }
     );
 
-    // 🌙 Initialize sleep/wake manager (eliminates idle Redis requests)
     initializeWorkerManager(worker);
-
-    // 🕵️ WORKER HEARTBEAT (Proves worker is not hung)
-    setInterval(() => {
-        console.log(`[WORKER] [${INSTANCE_ID}] Active & Polling nextsms_prod_v1...`);
-    }, 60000); // 1m check
 };
+
